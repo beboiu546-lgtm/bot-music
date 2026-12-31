@@ -1,9 +1,11 @@
 import asyncio
+import json
 import os
 import re
 import traceback
 from collections import deque
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -49,6 +51,48 @@ FFMPEG_OPTIONS = {
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 
 
+SPOTIFY_LINK = re.compile(
+    r"https?://open\.spotify\.com/(?:intl-[\w-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
+)
+
+
+async def spotify_tracks(kind, spotify_id):
+    """Read song names from Spotify's public embed page (no API key needed).
+
+    Spotify audio is DRM protected, so each song is played from YouTube.
+    Spotify lists at most 100 songs of a playlist on this page.
+    """
+    page_url = f"https://open.spotify.com/embed/{kind}/{spotify_id}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        async with session.get(page_url) as response:
+            page = await response.text()
+    match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    try:
+        entity = json.loads(match[1])["props"]["pageProps"]["state"]["data"]["entity"]
+    except (TypeError, KeyError, ValueError):
+        raise ValueError("Khong doc duoc link Spotify (playlist rieng tu hoac link sai).")
+
+    if kind == "track":
+        songs = [(entity, ", ".join(a["name"] for a in entity.get("artists", [])))]
+    else:
+        songs = [(t, t.get("subtitle", "")) for t in entity.get("trackList", [])]
+
+    tracks = []
+    for song, artists in songs:
+        title, artists = song["title"], artists.replace("\xa0", " ")
+        track = Track({
+            "title": f"{title} - {artists}",
+            "webpage_url": "https://open.spotify.com/track/" + song["uri"].split(":")[-1],
+            "duration": (song.get("duration") or 0) / 1000,
+            "uploader": artists,
+        })
+        track.search = f"ytsearch1:{artists} {title}"
+        tracks.append(track)
+    if not tracks:
+        raise ValueError("Playlist trong.")
+    return tracks
+
+
 class Track:
     """A queued song. The audio stream is only opened when it is its turn."""
 
@@ -59,9 +103,13 @@ class Track:
         thumbnails = data.get("thumbnails") or [{}]
         self.thumbnail = data.get("thumbnail") or thumbnails[-1].get("url", "")
         self.uploader = data.get("uploader") or data.get("channel") or "Unknown"
+        self.search = None  # YouTube search, for songs that come from Spotify
 
     @classmethod
     async def from_query(cls, query, *, loop):
+        spotify = SPOTIFY_LINK.match(query)
+        if spotify:
+            return await spotify_tracks(*spotify.groups())
         data = await loop.run_in_executor(
             None, lambda: ytdl.extract_info(query, download=False)
         )
@@ -79,9 +127,13 @@ class Track:
 
     async def open(self, *, loop, volume):
         # Stream links expire, so fetch a fresh one every time the track plays
-        data = await loop.run_in_executor(
-            None, lambda: ytdl.extract_info(self.url, download=False)
-        )
+        def extract():
+            url = self.url
+            if self.search:
+                url = ytdl.extract_info(self.search, download=False)["entries"][0]["url"]
+            return ytdl.extract_info(url, download=False)
+
+        data = await loop.run_in_executor(None, extract)
         return discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(data["url"], **FFMPEG_OPTIONS), volume
         )
@@ -164,8 +216,8 @@ class MusicCog(commands.Cog):
             print(f"[ERROR] {error}")
         asyncio.run_coroutine_threadsafe(self.play_next(guild), self.bot.loop)
 
-    @app_commands.command(name="play", description="Phat nhac tu link hoac ten bai")
-    @app_commands.describe(query="Link YouTube hoac ten bai hat")
+    @app_commands.command(name="play", description="Phat nhac tu link YouTube/Spotify hoac ten bai")
+    @app_commands.describe(query="Link YouTube, link Spotify hoac ten bai hat")
     async def play(self, interaction: discord.Interaction, query: str):
         await interaction.response.defer(thinking=True)
 
@@ -228,6 +280,11 @@ class MusicCog(commands.Cog):
                 embed.set_thumbnail(url=source.thumbnail)
             embed.set_footer(text=f"Requested by {interaction.user.display_name}")
             return await interaction.followup.send(embed=embed)
+
+        if not vc.is_playing() and not vc.is_paused() and not player.queue:
+            return await interaction.followup.send(
+                embed=discord.Embed(description="YouTube khong cho tai bai nay. Thu lai sau.", color=0xFF4444)
+            )
 
         added = tracks[0]
         embed = discord.Embed(
