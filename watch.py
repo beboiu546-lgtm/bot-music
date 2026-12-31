@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from aiohttp import WSMsgType, web
 
 PAGE = Path(__file__).with_name("watch.html")
+HOME = Path(__file__).with_name("home.html")
 MAX_ROOMS = 200
 YOUTUBE_ID = re.compile(r"[\w-]{11}")
 VIDEO_FILES = (".mp4", ".webm", ".m3u8")
@@ -101,7 +102,7 @@ def public_url():
 
 async def page(request):
     if request.match_info["room"] not in rooms:
-        return web.Response(status=404, text="Phòng đã hết hạn. Gõ /playstream để tạo phòng mới.")
+        return web.Response(status=404, text="Phòng đã hết hạn. Mở trang chủ hoặc gõ /playstream để tạo phòng mới.")
     return web.FileResponse(PAGE)
 
 
@@ -145,14 +146,25 @@ async def socket(request):
     return ws
 
 
-async def health(request):
-    return web.Response(text="ok")
+async def home(request):
+    return web.FileResponse(HOME)
+
+
+async def open_room(request):
+    link = (await request.post()).get("link")
+    video = parse_video(link) if isinstance(link, str) else None
+    if not video:
+        error = '<p id="error">Link không phát được. Dùng link YouTube hoặc link .mp4/.webm/.m3u8 (https).</p>'
+        page = HOME.read_text(encoding="utf-8").replace("<!--error-->", error)
+        return web.Response(status=400, text=page, content_type="text/html")
+    raise web.HTTPSeeOther(f"/w/{create_room(video)}")
 
 
 async def start_server():
-    app = web.Application()
+    app = web.Application(client_max_size=4096)
     app.add_routes([
-        web.get("/", health),
+        web.get("/", home),
+        web.post("/", open_room),
         web.get("/w/{room}", page),
         web.get("/ws/{room}", socket),
     ])

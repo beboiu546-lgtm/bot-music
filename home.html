@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xem phim chung</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #111214; color: #eee; font: 15px system-ui, sans-serif; padding: 16px; }
+  main { max-width: 560px; margin: 15vh auto 0; display: grid; gap: 16px; }
+  h1 { font-size: 22px; }
+  p { color: #a0a3a8; line-height: 1.5; }
+  form { display: grid; gap: 8px; }
+  input, button { font: inherit; border-radius: 6px; border: 0; padding: 12px 14px; }
+  input { background: #2b2d31; color: #eee; min-width: 0; }
+  button { background: #1db954; color: #04130a; font-weight: 600; cursor: pointer; }
+  #error { color: #ff8a8a; }
+</style>
+</head>
+<body>
+<main>
+  <h1>📺 Xem phim chung</h1>
+  <p>Dán link YouTube hoặc link phim .mp4 / .webm / .m3u8, rồi gửi link phòng cho bạn bè để cùng xem.</p>
+  <form method="post" action="/">
+    <input name="link" type="url" required placeholder="https://…" aria-label="Link phim">
+    <button>Xem ngay</button>
+  </form>
+  <!--error-->
+</main>
+</body>
+</html>
