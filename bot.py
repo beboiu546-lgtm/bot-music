@@ -21,6 +21,8 @@ BOT_STATUS = "/bé bo"
 YTDL_OPTIONS = {
     "format": "bestaudio/best",
     "noplaylist": False,
+    # Playlists are only listed here; each track is loaded right before it plays
+    "extract_flat": "in_playlist",
     "nocheckcertificate": True,
     "ignoreerrors": False,
     "quiet": True,
@@ -44,38 +46,44 @@ FFMPEG_OPTIONS = {
 }
 
 
-class YTDLSource(discord.PCMVolumeTransformer):
-    ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
+ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 
-    def __init__(self, source, *, data, volume=0.5):
-        super().__init__(source, volume)
-        self.data = data
-        self.title = data.get("title", "Unknown")
-        self.url = data.get("webpage_url", "")
-        self.duration = data.get("duration", 0)
-        self.thumbnail = data.get("thumbnail", "")
-        self.uploader = data.get("uploader", "Unknown")
+
+class Track:
+    """A queued song. The audio stream is only opened when it is its turn."""
+
+    def __init__(self, data):
+        self.title = data.get("title") or "Unknown"
+        self.url = data.get("webpage_url") or data.get("url", "")
+        self.duration = data.get("duration") or 0
+        thumbnails = data.get("thumbnails") or [{}]
+        self.thumbnail = data.get("thumbnail") or thumbnails[-1].get("url", "")
+        self.uploader = data.get("uploader") or data.get("channel") or "Unknown"
 
     @classmethod
-    async def from_url(cls, url, *, loop=None):
-        loop = loop or asyncio.get_event_loop()
+    async def from_query(cls, query, *, loop):
         data = await loop.run_in_executor(
-            None, lambda: cls.ytdl.extract_info(url, download=False)
+            None, lambda: ytdl.extract_info(query, download=False)
         )
         if data is None:
             raise ValueError("Khong the lay thong tin bai hat.")
         if "entries" in data:
-            entries = [e for e in data["entries"] if e]
-            if not entries:
+            tracks = [
+                cls(e) for e in data["entries"]
+                if e and e.get("title") not in ("[Private video]", "[Deleted video]")
+            ]
+            if not tracks:
                 raise ValueError("Playlist trong.")
-            return [cls._make(e) for e in entries]
-        return [cls._make(data)]
+            return tracks
+        return [cls(data)]
 
-    @classmethod
-    def _make(cls, data):
-        return cls(
-            discord.FFmpegPCMAudio(data["url"], **FFMPEG_OPTIONS),
-            data=data,
+    async def open(self, *, loop, volume):
+        # Stream links expire, so fetch a fresh one every time the track plays
+        data = await loop.run_in_executor(
+            None, lambda: ytdl.extract_info(self.url, download=False)
+        )
+        return discord.PCMVolumeTransformer(
+            discord.FFmpegPCMAudio(data["url"], **FFMPEG_OPTIONS), volume
         )
 
     @staticmethod
@@ -95,9 +103,10 @@ class MusicPlayer:
         self.loop = False
         self.loop_queue = False
         self.volume = 0.5
+        self.lock = asyncio.Lock()
 
-    def add(self, sources):
-        self.queue.extend(sources)
+    def add(self, tracks):
+        self.queue.extend(tracks)
 
     def next(self):
         if self.loop and self.current:
@@ -125,14 +134,35 @@ class MusicCog(commands.Cog):
             self.players[guild_id] = MusicPlayer(guild_id)
         return self.players[guild_id]
 
+    async def play_next(self, guild):
+        """Start the next track unless one is already playing. Skips broken tracks."""
+        player = self.get_player(guild.id)
+        async with player.lock:
+            while True:
+                vc = guild.voice_client
+                if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
+                    return None
+                track = player.next()
+                if not track:
+                    return None
+                try:
+                    source = await track.open(loop=self.bot.loop, volume=player.volume)
+                except Exception as e:
+                    print(f"[ERROR] Skipping {track.url}: {e}")
+                    player.current = None
+                    continue
+                # /stop or /leave may have run while the track was loading
+                if player.current is not track or not vc.is_connected():
+                    source.cleanup()
+                    return None
+                vc.play(source, after=lambda e: self._after(guild, e))
+                return track
+
     def _after(self, guild, error=None):
+        # Called from the audio thread, so hand over to the event loop
         if error:
             print(f"[ERROR] {error}")
-        player = self.get_player(guild.id)
-        source = player.next()
-        if source and guild.voice_client and guild.voice_client.is_connected():
-            guild.voice_client.play(source, after=lambda e: self._after(guild, e))
-            guild.voice_client.source.volume = player.volume
+        asyncio.run_coroutine_threadsafe(self.play_next(guild), self.bot.loop)
 
     @app_commands.command(name="play", description="Phat nhac tu link hoac ten bai")
     @app_commands.describe(query="Link YouTube hoac ten bai hat")
@@ -164,7 +194,7 @@ class MusicCog(commands.Cog):
             query = f"ytsearch:{query}"
 
         try:
-            sources = await YTDLSource.from_url(query, loop=self.bot.loop)
+            tracks = await Track.from_query(query, loop=self.bot.loop)
         except yt_dlp.utils.DownloadError as e:
             msg = str(e)
             if "403" in msg:
@@ -181,35 +211,34 @@ class MusicCog(commands.Cog):
                 embed=discord.Embed(description=f"Loi: {e}", color=0xFF4444)
             )
 
-        player.add(sources)
+        player.add(tracks)
 
-        if not vc.is_playing() and not vc.is_paused():
-            source = player.next()
-            if source:
-                vc.play(source, after=lambda e: self._after(guild, e))
-                vc.source.volume = player.volume
-                embed = discord.Embed(
-                    title="Now Playing",
-                    description=f"[{source.title}]({source.url})",
-                    color=EMBED_COLOR,
-                )
-                embed.add_field(name="Duration", value=YTDLSource.fmt_dur(source.duration))
-                embed.add_field(name="Channel", value=source.uploader)
-                if source.thumbnail:
-                    embed.set_thumbnail(url=source.thumbnail)
-                embed.set_footer(text=f"Requested by {interaction.user.display_name}")
-                return await interaction.followup.send(embed=embed)
+        source = await self.play_next(guild)
+        if source:
+            embed = discord.Embed(
+                title="Now Playing",
+                description=f"[{source.title}]({source.url})",
+                color=EMBED_COLOR,
+            )
+            embed.add_field(name="Duration", value=Track.fmt_dur(source.duration))
+            embed.add_field(name="Channel", value=source.uploader)
+            if len(tracks) > 1:
+                embed.add_field(name="Playlist", value=f"Added {len(tracks)} tracks", inline=False)
+            if source.thumbnail:
+                embed.set_thumbnail(url=source.thumbnail)
+            embed.set_footer(text=f"Requested by {interaction.user.display_name}")
+            return await interaction.followup.send(embed=embed)
 
-        added = sources[0]
+        added = tracks[0]
         embed = discord.Embed(
             title="Added to Queue",
             description=f"[{added.title}]({added.url})",
             color=EMBED_COLOR,
         )
-        embed.add_field(name="Duration", value=YTDLSource.fmt_dur(added.duration))
+        embed.add_field(name="Duration", value=Track.fmt_dur(added.duration))
         embed.add_field(name="Position", value=f"#{len(player.queue)}")
-        if len(sources) > 1:
-            embed.add_field(name="Playlist", value=f"Added {len(sources)} tracks", inline=False)
+        if len(tracks) > 1:
+            embed.add_field(name="Playlist", value=f"Added {len(tracks)} tracks", inline=False)
         if added.thumbnail:
             embed.set_thumbnail(url=added.thumbnail)
         await interaction.followup.send(embed=embed)
@@ -274,6 +303,9 @@ class MusicCog(commands.Cog):
             return await interaction.response.send_message(
                 embed=discord.Embed(description="Khong co bai nao dang phat.", color=0xFF4444), ephemeral=True
             )
+        player = self.get_player(interaction.guild.id)
+        if player.loop:
+            player.current = None  # skip past the looped track
         vc.stop()
         await interaction.response.send_message(
             embed=discord.Embed(description="Skipped!", color=EMBED_COLOR)
@@ -329,15 +361,18 @@ class MusicCog(commands.Cog):
                 loop_status = " | 🔁 Treo hàng chờ"
             embed.add_field(
                 name="Now Playing",
-                value=f"[{player.current.title}]({player.current.url}) `{YTDLSource.fmt_dur(player.current.duration)}`{loop_status}",
+                value=f"[{player.current.title}]({player.current.url}) `{Track.fmt_dur(player.current.duration)}`{loop_status}",
                 inline=False,
             )
         if player.queue:
             lines = []
             for i, s in enumerate(list(player.queue)[:15], 1):
-                lines.append(f"`{i}.` [{s.title}]({s.url}) `{YTDLSource.fmt_dur(s.duration)}`")
-            if len(player.queue) > 15:
-                lines.append(f"...and {len(player.queue) - 15} more")
+                line = f"`{i}.` [{s.title[:60]}]({s.url}) `{Track.fmt_dur(s.duration)}`"
+                if len("\n".join(lines + [line])) > 980:
+                    break
+                lines.append(line)
+            if len(player.queue) > len(lines):
+                lines.append(f"...and {len(player.queue) - len(lines)} more")
             embed.add_field(name="Up Next", value="\n".join(lines), inline=False)
         if not player.current and not player.queue:
             embed.description = "Queue is empty."
@@ -368,7 +403,7 @@ class MusicCog(commands.Cog):
             )
         s = player.current
         embed = discord.Embed(title="Now Playing", description=f"[{s.title}]({s.url})", color=EMBED_COLOR)
-        embed.add_field(name="Duration", value=YTDLSource.fmt_dur(s.duration))
+        embed.add_field(name="Duration", value=Track.fmt_dur(s.duration))
         embed.add_field(name="Channel", value=s.uploader)
         
         loop_status = ""
