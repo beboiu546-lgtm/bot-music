@@ -27,21 +27,6 @@ YTDL_OPTIONS = {
     "no_warnings": True,
     "default_search": "ytsearch",
     "source_address": "0.0.0.0",
-    "http_headers": {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.youtube.com/",
-    },
-    "extractor_args": {
-        "youtube": {
-            "skip": ["dash", "hls"],
-            "player_client": ["android", "web"],
-        }
-    },
     "retries": 5,
     "fragment_retries": 5,
     "skip_unavailable_fragments": True,
