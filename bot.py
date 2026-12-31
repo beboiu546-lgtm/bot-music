@@ -2,6 +2,8 @@ import asyncio
 import json
 import os
 import re
+import tempfile
+import time
 import traceback
 from collections import deque
 
@@ -47,6 +49,31 @@ FFMPEG_OPTIONS = {
     "options": "-vn -bufsize 512k",
 }
 
+
+def youtube_cookie_file():
+    """Cookies from the YOUTUBE_COOKIES variable, or a local cookies.txt.
+
+    YouTube blocks server IPs with "Sign in to confirm you're not a bot"
+    unless requests carry a signed-in account's cookies.
+    """
+    text = os.getenv("YOUTUBE_COOKIES")
+    if not text:
+        if not os.path.exists("cookies.txt"):
+            print("[WARN] YOUTUBE_COOKIES is not set; YouTube may block this server.")
+            return None
+        with open("cookies.txt", encoding="utf-8") as f:
+            text = f.read()
+    # yt-dlp writes refreshed cookies back to the file, so give it a private copy
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
+        if not text.startswith("# "):
+            f.write("# Netscape HTTP Cookie File\n")
+        f.write(text.replace("\r\n", "\n") + "\n")
+    return f.name
+
+
+cookie_file = youtube_cookie_file()
+if cookie_file:
+    YTDL_OPTIONS["cookiefile"] = cookie_file
 
 ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 
@@ -134,6 +161,8 @@ class Track:
             return ytdl.extract_info(url, download=False)
 
         data = await loop.run_in_executor(None, extract)
+        # YouTube answers 403 if a fresh stream link is opened too early
+        await asyncio.sleep(max(0, data.get("available_at", 0) - time.time()))
         return discord.PCMVolumeTransformer(
             discord.FFmpegPCMAudio(data["url"], **FFMPEG_OPTIONS), volume
         )
@@ -249,8 +278,10 @@ class MusicCog(commands.Cog):
             tracks = await Track.from_query(query, loop=self.bot.loop)
         except yt_dlp.utils.DownloadError as e:
             msg = str(e)
-            if "403" in msg:
-                tip = "Loi 403: YouTube chan. Thu dung link khac hoac them cookies.txt."
+            if "not a bot" in msg:
+                tip = "YouTube chan may chu. Cap nhat bien YOUTUBE_COOKIES bang cookies moi."
+            elif "403" in msg:
+                tip = "Loi 403: YouTube chan. Thu dung link khac hoac cap nhat YOUTUBE_COOKIES."
             elif "Private" in msg:
                 tip = "Video nay bi dat che do rieng tu."
             else:
