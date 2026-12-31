@@ -12,6 +12,8 @@ from discord.ext import commands
 from dotenv import load_dotenv
 import yt_dlp
 
+import watch
+
 load_dotenv()
 BOT_TOKEN = os.getenv("DISCORD_TOKEN")
 COMMAND_PREFIX = "!"
@@ -54,11 +56,6 @@ ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 SPOTIFY_LINK = re.compile(
     r"https?://open\.spotify\.com/(?:intl-[\w-]+/)?(track|album|playlist)/([A-Za-z0-9]+)"
 )
-
-# Discord's own "Watch Together" activity
-WATCH_TOGETHER_APP_ID = 880218394199220334
-YOUTUBE_LINK = re.compile(r"https?://(?:(?:www\.|m\.|music\.)?youtube\.com|youtu\.be)/\S+")
-
 
 async def spotify_tracks(kind, spotify_id):
     """Read song names from Spotify's public embed page (no API key needed).
@@ -304,49 +301,38 @@ class MusicCog(commands.Cog):
             embed.set_thumbnail(url=added.thumbnail)
         await interaction.followup.send(embed=embed)
 
-    @app_commands.command(name="playstream", description="Xem YouTube/phim cùng nhau trong kênh thoại")
-    @app_commands.describe(link="Link YouTube muốn xem (không bắt buộc)")
+    @app_commands.command(name="playstream", description="Xem phim cùng nhau trên web")
+    @app_commands.describe(link="Link YouTube hoặc link phim .mp4/.m3u8 (không bắt buộc)")
     async def playstream(self, interaction: discord.Interaction, link: str = None):
         async def fail(text):
             await interaction.response.send_message(
                 embed=discord.Embed(description=text, color=0xFF4444), ephemeral=True
             )
 
-        if not interaction.user.voice or not interaction.user.voice.channel:
-            return await fail("Bạn cần vào kênh thoại trước!")
-        link = link.strip() if link else None
-        if link and not YOUTUBE_LINK.fullmatch(link):
-            return await fail("Chỉ nhận link YouTube. Phim từ nguồn khác: dùng Chia sẻ màn hình của Discord.")
+        base = watch.public_url()
+        if not base:
+            return await fail("Bot chưa có domain công khai cho trang xem phim.")
+        video = watch.parse_video(link) if link else None
+        if link and not video:
+            return await fail("Link không phát được. Dùng link YouTube hoặc link .mp4/.webm/.m3u8 (https).")
 
-        channel = interaction.user.voice.channel
-        try:
-            invite = await channel.create_invite(
-                max_age=86400,
-                target_type=discord.InviteTarget.embedded_application,
-                target_application_id=WATCH_TOGETHER_APP_ID,
-            )
-        except discord.Forbidden:
-            return await fail("Bot thiếu quyền **Tạo lời mời** (Create Invite) ở kênh thoại này.")
-        except discord.HTTPException as e:
-            return await fail(f"Không mở được Watch Together: {e.text}")
-
-        steps = [f"**1.** Bấm **Xem cùng nhau** để mở Watch Together trong {channel.mention}."]
-        if link:
-            steps.append(f"**2.** Dán link này vào ô tìm kiếm:\n```{link}```")
-        else:
-            steps.append("**2.** Tìm video hoặc dán link YouTube vào ô tìm kiếm.")
-
+        url = f"{base}/w/{watch.create_room(video)}"
+        steps = [
+            "**1.** Vào kênh thoại để nói chuyện với nhau.",
+            "**2.** Mỗi người bấm **Mở phòng xem**, rồi bấm **Vào xem**.",
+            "Phát, dừng và tua được đồng bộ cho cả phòng.",
+        ]
         # The bot's music would play over the video
         vc = interaction.guild.voice_client
-        if vc and vc.channel == channel and vc.is_playing():
+        voice = interaction.user.voice
+        if voice and vc and vc.channel == voice.channel and vc.is_playing():
             vc.pause()
             steps.append("Đã tạm dừng nhạc. Dùng `/resume` để phát tiếp.")
-        steps.append("Phim không có trên YouTube: dùng **Chia sẻ màn hình** của Discord.")
 
         view = discord.ui.View()
-        view.add_item(discord.ui.Button(label="Xem cùng nhau", url=invite.url))
+        view.add_item(discord.ui.Button(label="Mở phòng xem", url=url))
         await interaction.response.send_message(
-            embed=discord.Embed(title="📺 Watch Together", description="\n".join(steps), color=EMBED_COLOR),
+            embed=discord.Embed(title="📺 Xem phim chung", description="\n".join(steps), color=EMBED_COLOR),
             view=view,
         )
 
@@ -541,6 +527,15 @@ intents.message_content = True
 intents.voice_states = True
 
 bot = commands.Bot(command_prefix=COMMAND_PREFIX, intents=intents)
+
+
+@bot.event
+async def setup_hook():
+    # Runs once, unlike on_ready which repeats after reconnects
+    try:
+        await watch.start_server()
+    except OSError as e:
+        print(f"[ERROR] Watch page failed to start: {e}")
 
 
 @bot.event
