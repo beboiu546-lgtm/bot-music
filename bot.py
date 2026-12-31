@@ -181,6 +181,7 @@ class MusicPlayer:
         self.guild_id = guild_id
         self.queue = deque()
         self.current = None
+        self.channel = None  # text channel for "Now Playing" messages
         self.loop = False
         self.loop_queue = False
         self.volume = 0.5
@@ -215,29 +216,72 @@ class MusicCog(commands.Cog):
             self.players[guild_id] = MusicPlayer(guild_id)
         return self.players[guild_id]
 
-    async def play_next(self, guild):
-        """Start the next track unless one is already playing. Skips broken tracks."""
+    async def play_next(self, guild, *, announce=True):
+        """Start the next track unless one is already playing.
+
+        A single broken track is passed over. If YouTube blocks the server, or
+        several tracks fail in a row, the rest of the queue is kept.
+        """
         player = self.get_player(guild.id)
         async with player.lock:
+            failures = 0
             while True:
                 vc = guild.voice_client
                 if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
                     return None
+                previous = player.current
                 track = player.next()
                 if not track:
                     return None
                 try:
                     source = await track.open(loop=self.bot.loop, volume=player.volume)
                 except Exception as e:
-                    print(f"[ERROR] Skipping {track.url}: {e}")
+                    print(f"[ERROR] Cannot play {track.url}: {e}")
+                    # /stop or /leave may have run while the track was loading
+                    if player.current is not track:
+                        return None
                     player.current = None
+                    failures += 1
+                    if "not a bot" in str(e) or failures >= 3:
+                        player.queue.appendleft(track)
+                        await self.send(player, discord.Embed(
+                            description=(
+                                f"Không tải được **{track.title}**. Danh sách phát vẫn được giữ: "
+                                "dùng /play để thử lại hoặc /skip để bỏ qua bài này."
+                                + ("\nYouTube đang chặn máy chủ, cần cập nhật biến YOUTUBE_COOKIES."
+                                   if "not a bot" in str(e) else "")
+                            ),
+                            color=0xFF4444,
+                        ))
+                        return None
+                    await self.send(player, discord.Embed(
+                        description=f"Không phát được **{track.title}**, chuyển bài tiếp theo.",
+                        color=0xFF4444,
+                    ))
                     continue
                 # /stop or /leave may have run while the track was loading
                 if player.current is not track or not vc.is_connected():
                     source.cleanup()
                     return None
                 vc.play(source, after=lambda e: self._after(guild, e))
+                # A looped track is not announced again every time it restarts
+                if announce and track is not previous:
+                    embed = discord.Embed(
+                        title="Now Playing",
+                        description=f"[{track.title}]({track.url})",
+                        color=EMBED_COLOR,
+                    )
+                    embed.add_field(name="Duration", value=Track.fmt_dur(track.duration))
+                    await self.send(player, embed)
                 return track
+
+    async def send(self, player, embed):
+        if not player.channel:
+            return
+        try:
+            await player.channel.send(embed=embed)
+        except discord.HTTPException as e:
+            print(f"[ERROR] Cannot send to the text channel: {e}")
 
     def _after(self, guild, error=None):
         # Called from the audio thread, so hand over to the event loop
@@ -270,6 +314,7 @@ class MusicCog(commands.Cog):
             )
 
         player = self.get_player(guild.id)
+        player.channel = interaction.channel
 
         if not re.match(r"https?://", query):
             query = f"ytsearch:{query}"
@@ -296,7 +341,8 @@ class MusicCog(commands.Cog):
 
         player.add(tracks)
 
-        source = await self.play_next(guild)
+        # The reply below already names the track
+        source = await self.play_next(guild, announce=False)
         if source:
             embed = discord.Embed(
                 title="Now Playing",
@@ -387,17 +433,24 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="skip", description="Bỏ qua bài hiện tại")
     async def skip(self, interaction: discord.Interaction):
         vc = interaction.guild.voice_client
-        if not vc or not vc.is_playing():
+        player = self.get_player(interaction.guild.id)
+        playing = vc and (vc.is_playing() or vc.is_paused())
+        # While a track is loading, another skip must not drop the one after it
+        if not vc or (not playing and (player.lock.locked() or not player.queue)):
             return await interaction.response.send_message(
                 embed=discord.Embed(description="Khong co bai nao dang phat.", color=0xFF4444), ephemeral=True
             )
-        player = self.get_player(interaction.guild.id)
-        if player.loop:
-            player.current = None  # skip past the looped track
-        vc.stop()
+        player.channel = interaction.channel
+        skipped = player.current if playing else player.queue.popleft()
+        if playing:
+            if player.loop:
+                player.current = None  # skip past the looped track
+            vc.stop()  # the "after" callback starts the next track
         await interaction.response.send_message(
-            embed=discord.Embed(description="Skipped!", color=EMBED_COLOR)
+            embed=discord.Embed(description=f"Đã bỏ qua **{skipped.title}**", color=EMBED_COLOR)
         )
+        if not playing:
+            await self.play_next(interaction.guild)
 
     @app_commands.command(name="stop", description="Dung nhac va roi kenh")
     async def stop(self, interaction: discord.Interaction):
