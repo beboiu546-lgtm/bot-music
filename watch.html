@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Xem phim chung</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { background: #111214; color: #eee; font: 15px system-ui, sans-serif; padding: 16px; }
+  main { max-width: 1000px; margin: auto; display: grid; gap: 12px; }
+  header, .bar, form { display: flex; gap: 8px; align-items: center; }
+  header { justify-content: space-between; }
+  h1 { font-size: 18px; }
+  #viewers, #clock { color: #a0a3a8; white-space: nowrap; }
+  #screen { display: flex; flex-direction: column; gap: 8px; background: #111214; }
+  #stage { position: relative; aspect-ratio: 16/9; background: #000; border-radius: 8px; overflow: hidden; }
+  #stage iframe, #stage video { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  #join { position: absolute; inset: 0; margin: auto; width: max-content; height: max-content; z-index: 2; font-size: 18px; padding: 14px 28px; }
+  #screen:fullscreen { padding: 8px; justify-content: center; }
+  #screen:fullscreen #stage { flex: 1; aspect-ratio: auto; }
+  button, input[type=url] { font: inherit; border-radius: 6px; border: 0; padding: 8px 14px; }
+  button { background: #1db954; color: #04130a; font-weight: 600; cursor: pointer; }
+  input[type=url] { flex: 1; min-width: 0; background: #2b2d31; color: #eee; }
+  #seek { flex: 1; min-width: 0; accent-color: #1db954; }
+  #volume { width: 80px; accent-color: #1db954; }
+  #message { color: #ff8a8a; min-height: 1.2em; }
+  [hidden] { display: none !important; }
+  @media (max-width: 600px) { #volume { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>📺 Xem phim chung</h1><span id="viewers"></span></header>
+  <div id="screen">
+    <div id="stage"><button id="join">▶ Vào xem</button><div id="player"></div></div>
+    <div class="bar">
+      <button id="toggle">Phát</button>
+      <input id="seek" type="range" min="0" max="0" step="1" value="0" aria-label="Tua">
+      <span id="clock">0:00</span>
+      <input id="volume" type="range" min="0" max="100" value="80" aria-label="Âm lượng">
+      <button id="full">⛶</button>
+    </div>
+  </div>
+  <form id="load">
+    <input id="link" type="url" required placeholder="Dán link YouTube hoặc link phim .mp4 / .m3u8">
+    <button>Mở</button>
+  </form>
+  <p id="message"></p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ws, state, receivedAt = 0, joined = false, player = null, loaded = "", seeking = false;
+
+const expected = () => state.time + (state.playing ? (Date.now() - receivedAt) / 1000 : 0);
+const send = data => ws.readyState === 1 && ws.send(JSON.stringify(data));
+const say = text => $("message").textContent = text;
+const fmt = s => {
+  s = Math.floor(s || 0);
+  const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60, sec = String(s % 60).padStart(2, "0");
+  return h ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+};
+
+function script(src) {
+  return new Promise((ok, fail) => {
+    const tag = document.createElement("script");
+    tag.src = src; tag.onload = ok; tag.onerror = fail;
+    document.head.append(tag);
+  });
+}
+
+let youtubeApi;
+function loadYouTubeApi() {
+  return youtubeApi ||= new Promise((ok, fail) => {
+    window.onYouTubeIframeAPIReady = ok;
+    script("https://www.youtube.com/iframe_api").catch(fail);
+  });
+}
+
+// Both players are wrapped in the same small interface
+async function youtubePlayer(id, box) {
+  await loadYouTubeApi();
+  const inner = box.appendChild(document.createElement("div"));
+  return new Promise(ok => {
+    const yt = new YT.Player(inner, {
+      videoId: id,
+      playerVars: { controls: 0, disablekb: 1, rel: 0, playsinline: 1 },
+      events: {
+        onReady: () => ok({
+          play: () => yt.playVideo(), pause: () => yt.pauseVideo(),
+          playing: () => [1, 3].includes(yt.getPlayerState()),
+          ended: () => yt.getPlayerState() === 0,
+          time: () => yt.getCurrentTime(), seek: t => yt.seekTo(t, true),
+          duration: () => yt.getDuration(), volume: v => yt.setVolume(v),
+        }),
+        onError: () => say("YouTube không cho phát video này ở trang khác. Thử video khác."),
+      },
+    });
+  });
+}
+
+async function filePlayer(src, box) {
+  const video = box.appendChild(document.createElement("video"));
+  video.playsInline = true;
+  video.onerror = () => say("Không phát được file này.");
+  video.onclick = () => state.playing && video.play(); // if the browser blocked autoplay
+  if (new URL(src).pathname.toLowerCase().endsWith(".m3u8") && !video.canPlayType("application/vnd.apple.mpegurl")) {
+    await script("https://cdn.jsdelivr.net/npm/hls.js@1");
+    const hls = new Hls();
+    hls.loadSource(src); hls.attachMedia(video);
+  } else {
+    video.src = src;
+  }
+  return {
+    play: () => video.play().catch(() => say("Bấm vào video để phát.")), pause: () => video.pause(),
+    playing: () => !video.paused, ended: () => video.ended,
+    time: () => video.currentTime, seek: t => video.currentTime = t,
+    duration: () => video.duration || 0, volume: v => video.volume = v / 100,
+  };
+}
+
+async function show() {
+  if (!joined || !state?.video) return;
+  const key = state.video.kind + state.video.src;
+  if (key === loaded) return apply();
+  loaded = key; player = null; say("");
+  const box = document.createElement("div");
+  $("player").replaceChildren(box);
+  const make = state.video.kind === "youtube" ? youtubePlayer : filePlayer;
+  const created = await make(state.video.src, box);
+  if (key !== loaded) return;
+  player = created;
+  player.volume(+$("volume").value);
+  apply();
+}
+
+// Make the local player match the room
+function apply() {
+  if (!player) return;
+  const target = expected(), duration = player.duration();
+  const over = duration > 0 && target >= duration;
+  if (!over && Math.abs(player.time() - target) > 1.5) player.seek(target);
+  if (state.playing && !over && !player.playing()) player.play();
+  if (!state.playing && player.playing()) player.pause();
+}
+
+function connect() {
+  ws = new WebSocket(location.origin.replace(/^http/, "ws") + location.pathname.replace("/w/", "/ws/"));
+  ws.onmessage = event => {
+    const data = JSON.parse(event.data);
+    if (data.error) return say(data.error);
+    state = data; receivedAt = Date.now();
+    $("viewers").textContent = `${data.viewers} người đang xem`;
+    $("toggle").textContent = data.playing ? "Dừng" : "Phát";
+    show();
+  };
+  ws.onclose = () => { say("Mất kết nối, đang thử lại…"); setTimeout(connect, 3000); };
+  ws.onopen = () => say("");
+}
+
+$("join").onclick = () => { joined = true; $("join").hidden = true; show(); };
+$("toggle").onclick = () => {
+  if (!player) return;
+  const restart = !state.playing && player.ended();
+  send({ type: state.playing ? "pause" : "play", time: restart ? 0 : player.time() });
+};
+$("seek").oninput = () => { seeking = true; $("clock").textContent = fmt($("seek").value); };
+$("seek").onchange = () => { seeking = false; send({ type: "seek", time: +$("seek").value }); };
+$("volume").oninput = () => player?.volume(+$("volume").value);
+$("full").onclick = () => document.fullscreenElement ? document.exitFullscreen() : $("screen").requestFullscreen?.();
+$("load").onsubmit = event => {
+  event.preventDefault(); say("");
+  send({ type: "load", link: $("link").value });
+  $("link").value = "";
+};
+
+setInterval(() => {
+  if (!player) return;
+  $("seek").max = Math.floor(player.duration());
+  if (!seeking) {
+    $("seek").value = Math.floor(player.time());
+    $("clock").textContent = `${fmt(player.time())} / ${fmt(player.duration())}`;
+  }
+}, 500);
+setInterval(() => send({ type: "sync" }), 5000);
+connect();
+</script>
+</body>
+</html>
